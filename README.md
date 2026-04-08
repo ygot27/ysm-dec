@@ -49,7 +49,6 @@ Typical outputs / 常见输出：
 │  └─ zstd/
 ├─ build_ysm_dec.bat
 ├─ launch_ysm_c_unpack.bat
-├─ test_examples_c_full.bat
 ├─ LICENSE
 └─ THIRD_PARTY_NOTICES.md
 ```
@@ -192,24 +191,6 @@ unpacked_c\<input-file-name>\
 - `restored/` 更适合中间结果分析
 - `pack_recovered/` is better for directly browsing recovered assets
 - `pack_recovered/` 更适合直接查看恢复后的结果
-
-## Testing | 测试
-
-Batch regression script / 批处理回归脚本：
-
-```bat
-test_examples_c_full.bat <examples-dir> [out-dir]
-```
-
-Examples / 示例：
-
-```bat
-test_examples_c_full.bat D:\samples\ysm
-test_examples_c_full.bat D:\samples\ysm D:\tmp\ysm-regression
-```
-
-The script checks key recovered artifacts such as `restore_manifest.json`, `pack_manifest.json`, animation outputs, and `main_mesh.bbmodel`.
-脚本会检查关键恢复结果，例如 `restore_manifest.json`、`pack_manifest.json`、动画输出和 `main_mesh.bbmodel`。
 
 ## Status | 当前状态
 
