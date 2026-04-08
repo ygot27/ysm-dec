@@ -13,8 +13,6 @@ English | 中文
 
 - Reads `.ysm` files, extracts internal payloads, and restores recovered assets into an output directory
 - 读取 `.ysm` 文件，提取内部数据，并把恢复结果输出到指定目录
-- Pure C runtime path, no runtime dependency on `ysm-core` or Python
-- 纯 C 运行时路径，运行时不再依赖 `ysm-core` 或 Python
 - Bundles zstd source material needed by the decoder build
 - 已包含解码器构建所需的 zstd 相关源码材料
 
@@ -92,14 +90,6 @@ Outputs / 生成文件：
 - `ysm-dec-c.exe`
 - `ysm-post-c.exe`
 - `ysm-dec-gui.exe`
-
-Recommended:
-推荐：
-
-- `zig` is the easiest Windows build path
-- `zig` 是 Windows 下最省心的构建方式
-- GCC works well with a complete MinGW-w64 / MSYS2 environment
-- GCC 更适合配套完整的 MinGW-w64 / MSYS2 环境
 
 ## Explicit Compiler Paths | 显式指定编译器路径
 
@@ -191,15 +181,6 @@ unpacked_c\<input-file-name>\
 - `restored/` 更适合中间结果分析
 - `pack_recovered/` is better for directly browsing recovered assets
 - `pack_recovered/` 更适合直接查看恢复后的结果
-
-## Status | 当前状态
-
-- No runtime `ysm-core` dependency
-- 运行时不再依赖 `ysm-core`
-- Old native `.so` compatibility argument removed
-- 旧的 native `.so` 兼容参数已移除
-- Native hash dependency replaced by a pure C equivalent implementation
-- 原先的 native hash 依赖已替换为纯 C 等价实现
 
 ## License | 许可证
 
