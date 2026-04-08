@@ -1,0 +1,21 @@
+# Build outputs
+*.exe
+*.dll
+*.obj
+*.o
+*.res
+*.pdb
+*.ilk
+*.lib
+*.exp
+
+# Temporary and test outputs
+out/
+analysis_tmp/
+unpacked_c/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+

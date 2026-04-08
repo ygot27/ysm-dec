@@ -1,0 +1,1401 @@
+#define UNICODE
+#define _UNICODE
+#define _CRT_SECURE_NO_WARNINGS
+
+#include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <wchar.h>
+#include <stdarg.h>
+
+#ifndef GET_X_LPARAM
+#define GET_X_LPARAM(lp) ((int)(short)LOWORD(lp))
+#endif
+#ifndef GET_Y_LPARAM
+#define GET_Y_LPARAM(lp) ((int)(short)HIWORD(lp))
+#endif
+
+#define IDC_OUTPUT_EDIT 1001
+#define IDC_BROWSE_OUTPUT 1002
+#define IDC_ADD_FILES 1003
+#define IDC_REMOVE_SELECTED 1004
+#define IDC_CLEAR_FINISHED 1005
+#define IDC_START 1006
+#define IDC_OPEN_OUTPUT 1007
+#define IDC_AUTO_OPEN 1008
+#define IDC_TASKS 1009
+#define IDC_LOG 1010
+#define IDC_STATUS 1011
+#define IDC_PROCESS_SELECTED 1012
+#define IDC_REMOVE_TASK_CONTEXT 1013
+#define IDC_OPEN_OUTPUT_CONTEXT 1014
+
+#define IDI_APP_ICON 2001
+
+#define WM_APP_LOG (WM_APP + 1)
+#define WM_APP_REFRESH (WM_APP + 2)
+#define WM_APP_DONE (WM_APP + 3)
+
+typedef enum TaskStatus {
+    TASK_PENDING = 0,
+    TASK_RUNNING = 1,
+    TASK_DONE = 2,
+    TASK_FAILED = 3
+} TaskStatus;
+
+typedef struct TaskItem {
+    wchar_t *input_path;
+    wchar_t *output_dir;
+    TaskStatus status;
+    DWORD exit_code;
+} TaskItem;
+
+typedef struct AppState {
+    HWND hwnd;
+    HWND output_label;
+    HWND output_edit;
+    HWND browse_button;
+    HWND add_button;
+    HWND remove_button;
+    HWND clear_button;
+    HWND start_button;
+    HWND open_button;
+    HWND auto_open_box;
+    HWND tasks_view;
+    HWND log_edit;
+    HWND status_label;
+    HFONT ui_font;
+    HFONT mono_font;
+    HANDLE worker_thread;
+    bool worker_active;
+    bool stop_requested;
+    bool exit_when_done;
+    bool single_task_only;
+    size_t single_task_index;
+    wchar_t repo_root[4096];
+    TaskItem *tasks;
+    size_t task_count;
+    size_t task_capacity;
+} AppState;
+
+typedef struct ByteBuffer {
+    char *data;
+    size_t len;
+    size_t cap;
+} ByteBuffer;
+
+static AppState *g_app = NULL;
+
+static wchar_t *dup_wstr(const wchar_t *text) {
+    size_t len = wcslen(text);
+    wchar_t *copy = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
+    if (!copy) {
+        return NULL;
+    }
+    memcpy(copy, text, (len + 1) * sizeof(wchar_t));
+    return copy;
+}
+
+static void free_task(TaskItem *task) {
+    if (!task) {
+        return;
+    }
+    free(task->input_path);
+    free(task->output_dir);
+    task->input_path = NULL;
+    task->output_dir = NULL;
+}
+
+static void join_path(wchar_t *dst, size_t dst_count, const wchar_t *left, const wchar_t *right) {
+    if (!dst || dst_count == 0) {
+        return;
+    }
+    dst[0] = L'\0';
+    if (!left) {
+        return;
+    }
+    _snwprintf(dst, dst_count, L"%ls", left);
+    dst[dst_count - 1] = L'\0';
+    size_t len = wcslen(dst);
+    if (len > 0 && dst[len - 1] != L'\\' && dst[len - 1] != L'/') {
+        _snwprintf(dst + len, dst_count - len, L"\\%ls", right ? right : L"");
+    } else {
+        _snwprintf(dst + len, dst_count - len, L"%ls", right ? right : L"");
+    }
+    dst[dst_count - 1] = L'\0';
+}
+
+static const wchar_t *base_name_ptr(const wchar_t *path) {
+    const wchar_t *slash = wcsrchr(path, L'\\');
+    const wchar_t *slash2 = wcsrchr(path, L'/');
+    const wchar_t *base = path;
+    if (slash && slash + 1 > base) {
+        base = slash + 1;
+    }
+    if (slash2 && slash2 + 1 > base) {
+        base = slash2 + 1;
+    }
+    return base;
+}
+
+static void file_stem_from_path(const wchar_t *path, wchar_t *dst, size_t dst_count) {
+    const wchar_t *base = base_name_ptr(path);
+    const wchar_t *dot = wcsrchr(base, L'.');
+    size_t len = dot && dot > base ? (size_t)(dot - base) : wcslen(base);
+    if (len >= dst_count) {
+        len = dst_count - 1;
+    }
+    memcpy(dst, base, len * sizeof(wchar_t));
+    dst[len] = L'\0';
+}
+
+static void sanitize_name(const wchar_t *src, wchar_t *dst, size_t dst_count) {
+    size_t out = 0;
+    if (dst_count == 0) {
+        return;
+    }
+    for (size_t i = 0; src[i] != L'\0' && out + 1 < dst_count; ++i) {
+        wchar_t ch = src[i];
+        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' || ch == L'/' ||
+            ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            ch = L'_';
+        }
+        dst[out++] = ch;
+    }
+    while (out > 0 && (dst[out - 1] == L'.' || dst[out - 1] == L' ')) {
+        out--;
+    }
+    if (out == 0 && dst_count > 1) {
+        const wchar_t *fallback = L"output";
+        while (*fallback && out + 1 < dst_count) {
+            dst[out++] = *fallback++;
+        }
+    }
+    dst[out] = L'\0';
+}
+
+static const wchar_t *task_status_text(TaskStatus status) {
+    switch (status) {
+        case TASK_PENDING:
+            return L"待处理";
+        case TASK_RUNNING:
+            return L"处理中";
+        case TASK_DONE:
+            return L"完成";
+        case TASK_FAILED:
+            return L"失败";
+        default:
+            return L"未知";
+    }
+}
+
+static void set_status_text(AppState *app, const wchar_t *text) {
+    if (!app || !app->status_label) {
+        return;
+    }
+    SetWindowTextW(app->status_label, text);
+}
+
+static void append_log_text(AppState *app, const wchar_t *text) {
+    if (!app || !app->log_edit || !text) {
+        return;
+    }
+    int length = GetWindowTextLengthW(app->log_edit);
+    SendMessageW(app->log_edit, EM_SETSEL, (WPARAM)length, (LPARAM)length);
+    SendMessageW(app->log_edit, EM_REPLACESEL, FALSE, (LPARAM)text);
+}
+
+static void post_log_owned(wchar_t *text) {
+    if (!g_app || !g_app->hwnd || !text) {
+        free(text);
+        return;
+    }
+    PostMessageW(g_app->hwnd, WM_APP_LOG, 0, (LPARAM)text);
+}
+
+static void post_logf(const wchar_t *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int needed = _vscwprintf(fmt, args);
+    va_end(args);
+    if (needed < 0) {
+        return;
+    }
+    wchar_t *buffer = (wchar_t *)calloc((size_t)needed + 1, sizeof(wchar_t));
+    if (!buffer) {
+        return;
+    }
+    va_start(args, fmt);
+    _vsnwprintf(buffer, (size_t)needed + 1, fmt, args);
+    va_end(args);
+    post_log_owned(buffer);
+}
+
+static void refresh_task_list(AppState *app) {
+    if (!app || !app->tasks_view) {
+        return;
+    }
+    int existing = ListView_GetItemCount(app->tasks_view);
+    while (existing > (int)app->task_count) {
+        ListView_DeleteItem(app->tasks_view, existing - 1);
+        existing--;
+    }
+    for (size_t i = 0; i < app->task_count; ++i) {
+        LVITEMW item;
+        ZeroMemory(&item, sizeof(item));
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = (LPWSTR)task_status_text(app->tasks[i].status);
+        if ((int)i >= existing) {
+            ListView_InsertItem(app->tasks_view, &item);
+        } else {
+            ListView_SetItemText(app->tasks_view, (int)i, 0, (LPWSTR)task_status_text(app->tasks[i].status));
+        }
+        ListView_SetItemText(app->tasks_view, (int)i, 1, app->tasks[i].input_path);
+        ListView_SetItemText(app->tasks_view, (int)i, 2, app->tasks[i].output_dir);
+    }
+}
+
+static void set_controls_enabled(AppState *app, BOOL enabled) {
+    if (!app) {
+        return;
+    }
+    EnableWindow(app->output_edit, enabled);
+    EnableWindow(app->browse_button, enabled);
+    EnableWindow(app->add_button, enabled);
+    EnableWindow(app->remove_button, enabled);
+    EnableWindow(app->clear_button, enabled);
+    EnableWindow(app->start_button, enabled);
+    EnableWindow(app->open_button, enabled);
+    EnableWindow(app->auto_open_box, enabled);
+    EnableWindow(app->tasks_view, enabled);
+    DragAcceptFiles(app->hwnd, enabled);
+}
+
+static int get_selected_task_index(const AppState *app) {
+    if (!app || !app->tasks_view) {
+        return -1;
+    }
+    return ListView_GetNextItem(app->tasks_view, -1, LVNI_SELECTED);
+}
+
+static BOOL ensure_task_capacity(AppState *app, size_t want) {
+    if (want <= app->task_capacity) {
+        return TRUE;
+    }
+    size_t next_cap = app->task_capacity ? app->task_capacity * 2 : 8;
+    while (next_cap < want) {
+        next_cap *= 2;
+    }
+    TaskItem *next = (TaskItem *)realloc(app->tasks, next_cap * sizeof(TaskItem));
+    if (!next) {
+        return FALSE;
+    }
+    for (size_t i = app->task_capacity; i < next_cap; ++i) {
+        ZeroMemory(&next[i], sizeof(TaskItem));
+    }
+    app->tasks = next;
+    app->task_capacity = next_cap;
+    return TRUE;
+}
+
+static bool output_dir_exists_in_tasks(const AppState *app, const wchar_t *candidate) {
+    for (size_t i = 0; i < app->task_count; ++i) {
+        if (_wcsicmp(app->tasks[i].output_dir, candidate) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static BOOL build_task_output_dir(AppState *app, const wchar_t *input_path, wchar_t *dst, size_t dst_count) {
+    wchar_t output_root[4096];
+    wchar_t stem[512];
+    wchar_t safe[512];
+
+    GetWindowTextW(app->output_edit, output_root, (int)(sizeof(output_root) / sizeof(output_root[0])));
+    file_stem_from_path(input_path, stem, sizeof(stem) / sizeof(stem[0]));
+    sanitize_name(stem, safe, sizeof(safe) / sizeof(safe[0]));
+    join_path(dst, dst_count, output_root, safe);
+    if (!output_dir_exists_in_tasks(app, dst)) {
+        return TRUE;
+    }
+    for (unsigned int i = 2; i < 10000; ++i) {
+        wchar_t candidate_name[640];
+        _snwprintf(candidate_name, sizeof(candidate_name) / sizeof(candidate_name[0]), L"%ls_%02u", safe, i);
+        candidate_name[(sizeof(candidate_name) / sizeof(candidate_name[0])) - 1] = L'\0';
+        join_path(dst, dst_count, output_root, candidate_name);
+        if (!output_dir_exists_in_tasks(app, dst)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL add_task(AppState *app, const wchar_t *path) {
+    if (!app || !path || !path[0]) {
+        return FALSE;
+    }
+    const wchar_t *suffix = wcsrchr(path, L'.');
+    if (!suffix || _wcsicmp(suffix, L".ysm") != 0) {
+        post_logf(L"[跳过] 不支持的文件: %ls\r\n", path);
+        return FALSE;
+    }
+    for (size_t i = 0; i < app->task_count; ++i) {
+        if (_wcsicmp(app->tasks[i].input_path, path) == 0) {
+            return TRUE;
+        }
+    }
+    if (!ensure_task_capacity(app, app->task_count + 1)) {
+        return FALSE;
+    }
+    wchar_t output_dir[4096];
+    if (!build_task_output_dir(app, path, output_dir, sizeof(output_dir) / sizeof(output_dir[0]))) {
+        return FALSE;
+    }
+    TaskItem *task = &app->tasks[app->task_count];
+    task->input_path = dup_wstr(path);
+    task->output_dir = dup_wstr(output_dir);
+    if (!task->input_path || !task->output_dir) {
+        free_task(task);
+        return FALSE;
+    }
+    task->status = TASK_PENDING;
+    task->exit_code = 0;
+    app->task_count++;
+    refresh_task_list(app);
+    return TRUE;
+}
+
+static void remove_task_at_index(AppState *app, size_t index) {
+    if (!app || index >= app->task_count) {
+        return;
+    }
+    free_task(&app->tasks[index]);
+    for (size_t i = index + 1; i < app->task_count; ++i) {
+        app->tasks[i - 1] = app->tasks[i];
+    }
+    app->task_count--;
+    if (app->task_count < app->task_capacity) {
+        ZeroMemory(&app->tasks[app->task_count], sizeof(TaskItem));
+    }
+}
+
+static void remove_selected_tasks(AppState *app) {
+    if (!app || app->worker_active) {
+        return;
+    }
+    int index = get_selected_task_index(app);
+    if (index < 0 || (size_t)index >= app->task_count) {
+        return;
+    }
+    remove_task_at_index(app, (size_t)index);
+    refresh_task_list(app);
+}
+
+static void clear_finished_tasks(AppState *app) {
+    if (!app || app->worker_active) {
+        return;
+    }
+    size_t write_index = 0;
+    for (size_t i = 0; i < app->task_count; ++i) {
+        if (app->tasks[i].status == TASK_PENDING || app->tasks[i].status == TASK_RUNNING) {
+            if (write_index != i) {
+                app->tasks[write_index] = app->tasks[i];
+            }
+            write_index++;
+        } else {
+            free_task(&app->tasks[i]);
+        }
+    }
+    app->task_count = write_index;
+    refresh_task_list(app);
+}
+
+static wchar_t *bytes_to_wide(const char *data, size_t len) {
+    if (!data) {
+        return dup_wstr(L"");
+    }
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, (int)len, NULL, 0);
+    UINT code_page = CP_UTF8;
+    if (need <= 0) {
+        code_page = CP_ACP;
+        need = MultiByteToWideChar(code_page, 0, data, (int)len, NULL, 0);
+    }
+    if (need <= 0) {
+        return dup_wstr(L"");
+    }
+    wchar_t *text = (wchar_t *)calloc((size_t)need + 1, sizeof(wchar_t));
+    if (!text) {
+        return NULL;
+    }
+    MultiByteToWideChar(code_page, code_page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, data, (int)len, text, need);
+    text[need] = L'\0';
+    return text;
+}
+
+static BOOL buffer_reserve(ByteBuffer *buffer, size_t want) {
+    if (want <= buffer->cap) {
+        return TRUE;
+    }
+    size_t next_cap = buffer->cap ? buffer->cap * 2 : 256;
+    while (next_cap < want) {
+        next_cap *= 2;
+    }
+    char *next = (char *)realloc(buffer->data, next_cap);
+    if (!next) {
+        return FALSE;
+    }
+    buffer->data = next;
+    buffer->cap = next_cap;
+    return TRUE;
+}
+
+static void buffer_clear(ByteBuffer *buffer) {
+    free(buffer->data);
+    buffer->data = NULL;
+    buffer->len = 0;
+    buffer->cap = 0;
+}
+
+static void emit_line_from_buffer(ByteBuffer *buffer, bool with_newline) {
+    size_t trim_len = buffer->len;
+    while (trim_len > 0 && (buffer->data[trim_len - 1] == '\r' || buffer->data[trim_len - 1] == '\n')) {
+        trim_len--;
+    }
+    wchar_t *line = bytes_to_wide(buffer->data, trim_len);
+    if (!line) {
+        buffer->len = 0;
+        return;
+    }
+    size_t line_len = wcslen(line);
+    size_t extra = with_newline ? 2 : 0;
+    wchar_t *out = (wchar_t *)realloc(line, (line_len + extra + 1) * sizeof(wchar_t));
+    if (!out) {
+        free(line);
+        buffer->len = 0;
+        return;
+    }
+    if (with_newline) {
+        out[line_len++] = L'\r';
+        out[line_len++] = L'\n';
+    }
+    out[line_len] = L'\0';
+    post_log_owned(out);
+    buffer->len = 0;
+}
+
+static void consume_output_chunk(ByteBuffer *buffer, const char *data, size_t len) {
+    size_t start = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\n') {
+            size_t segment = i + 1 - start;
+            if (buffer_reserve(buffer, buffer->len + segment + 1)) {
+                memcpy(buffer->data + buffer->len, data + start, segment);
+                buffer->len += segment;
+                buffer->data[buffer->len] = '\0';
+                emit_line_from_buffer(buffer, true);
+            }
+            start = i + 1;
+        }
+    }
+    if (start < len && buffer_reserve(buffer, buffer->len + (len - start) + 1)) {
+        memcpy(buffer->data + buffer->len, data + start, len - start);
+        buffer->len += len - start;
+        buffer->data[buffer->len] = '\0';
+    }
+}
+
+static void append_quoted_arg(wchar_t *dst, size_t dst_count, const wchar_t *arg) {
+    size_t len = wcslen(dst);
+    if (len + 1 < dst_count && len > 0) {
+        dst[len++] = L' ';
+        dst[len] = L'\0';
+    }
+    if (!arg) {
+        return;
+    }
+    if (len + 1 < dst_count) {
+        dst[len++] = L'"';
+        dst[len] = L'\0';
+    }
+    const wchar_t *p = arg;
+    while (*p && len + 2 < dst_count) {
+        unsigned int slash_count = 0;
+        while (*p == L'\\') {
+            slash_count++;
+            p++;
+        }
+        if (*p == L'"') {
+            while (slash_count-- > 0 && len + 2 < dst_count) {
+                dst[len++] = L'\\';
+                dst[len++] = L'\\';
+            }
+            dst[len++] = L'\\';
+            dst[len++] = L'"';
+            p++;
+            continue;
+        }
+        while (slash_count-- > 0 && len + 1 < dst_count) {
+            dst[len++] = L'\\';
+        }
+        if (!*p) {
+            break;
+        }
+        dst[len++] = *p++;
+    }
+    while (len > 0 && dst[len - 1] == L'\\' && len + 1 < dst_count) {
+        dst[len++] = L'\\';
+    }
+    if (len + 1 < dst_count) {
+        dst[len++] = L'"';
+    }
+    dst[len] = L'\0';
+}
+
+static void build_relative_command_line(
+    const AppState *app,
+    const wchar_t *entry_rel_path,
+    const wchar_t *const *args,
+    size_t arg_count,
+    wchar_t *cmdline,
+    size_t cmdline_count
+) {
+    wchar_t entry_path[4096];
+    join_path(entry_path, sizeof(entry_path) / sizeof(entry_path[0]), app->repo_root, entry_rel_path);
+    cmdline[0] = L'\0';
+    append_quoted_arg(cmdline, cmdline_count, entry_path);
+    for (size_t i = 0; i < arg_count; ++i) {
+        append_quoted_arg(cmdline, cmdline_count, args[i]);
+    }
+}
+
+static DWORD run_relative_command(
+    const AppState *app,
+    const wchar_t *title,
+    const wchar_t *entry_rel_path,
+    const wchar_t *const *args,
+    size_t arg_count
+) {
+    wchar_t cmdline[32768];
+    build_relative_command_line(app, entry_rel_path, args, arg_count, cmdline, sizeof(cmdline) / sizeof(cmdline[0]));
+    post_logf(L"[运行:%ls] %ls\r\n", title, cmdline);
+
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = NULL;
+    HANDLE write_pipe = NULL;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        post_logf(L"[错误:%ls] CreatePipe 失败: %lu\r\n", title, GetLastError());
+        return 1;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+
+    BOOL ok = CreateProcessW(
+        NULL,
+        cmdline,
+        NULL,
+        NULL,
+        TRUE,
+        CREATE_NO_WINDOW,
+        NULL,
+        app->repo_root,
+        &si,
+        &pi
+    );
+    CloseHandle(write_pipe);
+    write_pipe = NULL;
+
+    if (!ok) {
+        post_logf(L"[错误:%ls] CreateProcess 失败: %lu\r\n", title, GetLastError());
+        CloseHandle(read_pipe);
+        return 1;
+    }
+
+    ByteBuffer line_buffer;
+    ZeroMemory(&line_buffer, sizeof(line_buffer));
+    char chunk[4096];
+    DWORD bytes_read = 0;
+    while (ReadFile(read_pipe, chunk, sizeof(chunk), &bytes_read, NULL) && bytes_read > 0) {
+        consume_output_chunk(&line_buffer, chunk, (size_t)bytes_read);
+    }
+    if (line_buffer.len > 0) {
+        emit_line_from_buffer(&line_buffer, true);
+    }
+    buffer_clear(&line_buffer);
+    CloseHandle(read_pipe);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    post_logf(L"[结束:%ls] rc=%lu\r\n\r\n", title, exit_code);
+    return exit_code;
+}
+
+static BOOL ensure_dir_tree(const wchar_t *path) {
+    int rc = SHCreateDirectoryExW(NULL, path, NULL);
+    return rc == ERROR_SUCCESS || rc == ERROR_FILE_EXISTS || rc == ERROR_ALREADY_EXISTS;
+}
+
+static const wchar_t *preferred_open_dir(const AppState *app, size_t task_index, wchar_t *buffer, size_t buffer_count) {
+    if (!app || task_index >= app->task_count || !buffer || buffer_count == 0) {
+        return NULL;
+    }
+
+    join_path(buffer, buffer_count, app->tasks[task_index].output_dir, L"pack_recovered");
+    DWORD attr = GetFileAttributesW(buffer);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return buffer;
+    }
+    return app->tasks[task_index].output_dir;
+}
+
+static bool has_case_insensitive_suffix(const wchar_t *path, const wchar_t *suffix) {
+    size_t path_len = wcslen(path);
+    size_t suffix_len = wcslen(suffix);
+    if (path_len < suffix_len) {
+        return false;
+    }
+    return _wcsicmp(path + path_len - suffix_len, suffix) == 0;
+}
+
+static DWORD WINAPI worker_thread_main(LPVOID param) {
+    AppState *app = (AppState *)param;
+    for (size_t i = 0; i < app->task_count; ++i) {
+        if (app->stop_requested) {
+            break;
+        }
+        if (app->single_task_only && i != app->single_task_index) {
+            continue;
+        }
+        TaskItem *task = &app->tasks[i];
+        if (!app->single_task_only && task->status == TASK_DONE) {
+            continue;
+        }
+        task->status = TASK_RUNNING;
+        task->exit_code = 0;
+        PostMessageW(app->hwnd, WM_APP_REFRESH, 0, 0);
+        post_logf(L"=== %ls ===\r\n", task->input_path);
+
+        ensure_dir_tree(task->output_dir);
+        DWORD exit_code = 1;
+        if (!has_case_insensitive_suffix(task->input_path, L".ysm")) {
+            post_logf(L"[错误] C 版可视化当前只支持 .ysm。\r\n");
+            exit_code = 1;
+        } else {
+            const wchar_t *c_args[] = {
+                task->input_path,
+                task->output_dir,
+            };
+            exit_code = run_relative_command(
+                app,
+                L"C核心解码",
+                L"ysm-dec-c.exe",
+                c_args,
+                sizeof(c_args) / sizeof(c_args[0])
+            );
+            if (exit_code == 0) {
+                const wchar_t *post_args[] = {
+                    task->output_dir,
+                };
+                exit_code = run_relative_command(
+                    app,
+                    L"C后处理恢复",
+                    L"ysm-post-c.exe",
+                    post_args,
+                    sizeof(post_args) / sizeof(post_args[0])
+                );
+            }
+        }
+        task->exit_code = exit_code;
+        task->status = exit_code == 0 ? TASK_DONE : TASK_FAILED;
+        PostMessageW(app->hwnd, WM_APP_REFRESH, 0, 0);
+
+        if (exit_code == 0 && SendMessageW(app->auto_open_box, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            wchar_t open_dir[4096];
+            const wchar_t *target = preferred_open_dir(app, i, open_dir, sizeof(open_dir) / sizeof(open_dir[0]));
+            if (target) {
+                ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+            }
+        }
+    }
+    PostMessageW(app->hwnd, WM_APP_DONE, 0, 0);
+    return 0;
+}
+
+static void start_processing_internal(AppState *app, bool single_task_only, size_t task_index) {
+    if (!app || app->worker_active) {
+        return;
+    }
+    if (app->task_count == 0) {
+        MessageBoxW(app->hwnd, L"请先添加至少一个 .ysm 文件。", L"YSM 解包可视化工具", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (single_task_only && task_index >= app->task_count) {
+        MessageBoxW(app->hwnd, L"请先选中一条任务。", L"YSM 解包可视化工具", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    app->stop_requested = false;
+    app->worker_active = true;
+    app->single_task_only = single_task_only;
+    app->single_task_index = single_task_only ? task_index : (size_t)-1;
+    set_controls_enabled(app, FALSE);
+    set_status_text(app, single_task_only ? L"正在处理所选项目..." : L"正在运行...");
+    app->worker_thread = CreateThread(NULL, 0, worker_thread_main, app, 0, NULL);
+    if (!app->worker_thread) {
+        app->worker_active = false;
+        app->single_task_only = false;
+        app->single_task_index = (size_t)-1;
+        set_controls_enabled(app, TRUE);
+        set_status_text(app, L"创建后台线程失败");
+        MessageBoxW(app->hwnd, L"创建后台线程失败。", L"YSM 解包可视化工具", MB_OK | MB_ICONERROR);
+    }
+}
+
+static void start_processing(AppState *app) {
+    start_processing_internal(app, false, (size_t)-1);
+}
+
+static void process_selected_task(AppState *app) {
+    int index = get_selected_task_index(app);
+    if (index < 0 || (size_t)index >= app->task_count) {
+        MessageBoxW(app->hwnd, L"请先选中一条任务。", L"YSM 解包可视化工具", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    start_processing_internal(app, true, (size_t)index);
+}
+
+static void choose_output_dir(AppState *app) {
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = app->hwnd;
+    bi.lpszTitle = L"选择输出根目录";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) {
+        return;
+    }
+    wchar_t path[4096];
+    if (SHGetPathFromIDListW(pidl, path)) {
+        SetWindowTextW(app->output_edit, path);
+    }
+    CoTaskMemFree(pidl);
+}
+
+static void choose_input_files(AppState *app) {
+    wchar_t buffer[65536];
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ZeroMemory(buffer, sizeof(buffer));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = app->hwnd;
+    ofn.lpstrFilter = L"YSM 文件 (*.ysm)\0*.ysm\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = buffer;
+    ofn.nMaxFile = (DWORD)(sizeof(buffer) / sizeof(buffer[0]));
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) {
+        return;
+    }
+
+    wchar_t *cursor = buffer;
+    const wchar_t *directory = cursor;
+    cursor += wcslen(cursor) + 1;
+    if (*cursor == L'\0') {
+        add_task(app, directory);
+        return;
+    }
+    while (*cursor) {
+        wchar_t full[4096];
+        join_path(full, sizeof(full) / sizeof(full[0]), directory, cursor);
+        add_task(app, full);
+        cursor += wcslen(cursor) + 1;
+    }
+}
+
+static void scan_drag_path_for_ysm(AppState *app, const wchar_t *path, size_t *added, size_t *skipped) {
+    DWORD attr;
+    if (!app || !path || !path[0]) {
+        if (skipped) {
+            (*skipped)++;
+        }
+        return;
+    }
+    attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        if (skipped) {
+            (*skipped)++;
+        }
+        post_logf(L"[跳过] 无法访问: %ls\r\n", path);
+        return;
+    }
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        wchar_t pattern[4096];
+        WIN32_FIND_DATAW find_data;
+        HANDLE find_handle;
+        join_path(pattern, sizeof(pattern) / sizeof(pattern[0]), path, L"*");
+        find_handle = FindFirstFileW(pattern, &find_data);
+        if (find_handle == INVALID_HANDLE_VALUE) {
+            if (skipped) {
+                (*skipped)++;
+            }
+            post_logf(L"[跳过] 无法扫描目录: %ls\r\n", path);
+            return;
+        }
+        do {
+            wchar_t child[4096];
+            if (wcscmp(find_data.cFileName, L".") == 0 || wcscmp(find_data.cFileName, L"..") == 0) {
+                continue;
+            }
+            join_path(child, sizeof(child) / sizeof(child[0]), path, find_data.cFileName);
+            scan_drag_path_for_ysm(app, child, added, skipped);
+        } while (FindNextFileW(find_handle, &find_data));
+        FindClose(find_handle);
+        return;
+    }
+    {
+        size_t before = app->task_count;
+        if (add_task(app, path)) {
+            if (app->task_count > before) {
+                if (added) {
+                    (*added)++;
+                }
+            }
+        } else if (skipped) {
+            (*skipped)++;
+        }
+    }
+}
+
+static void handle_dropped_files(AppState *app, HDROP drop) {
+    if (!app || !drop) {
+        return;
+    }
+    if (app->worker_active) {
+        DragFinish(drop);
+        MessageBoxW(app->hwnd, L"当前正在处理任务，请等待完成后再拖入文件或文件夹。", L"YSM 解包可视化工具", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    size_t added = 0;
+    size_t skipped = 0;
+    for (UINT i = 0; i < count; ++i) {
+        UINT need = DragQueryFileW(drop, i, NULL, 0);
+        wchar_t *path = (wchar_t *)calloc((size_t)need + 1, sizeof(wchar_t));
+        if (!path) {
+            skipped++;
+            continue;
+        }
+        DragQueryFileW(drop, i, path, need + 1);
+        scan_drag_path_for_ysm(app, path, &added, &skipped);
+        free(path);
+    }
+    DragFinish(drop);
+    post_logf(L"[拖入] 新增 %zu 个任务，跳过 %zu 个项目。\r\n", added, skipped);
+}
+
+static void open_selected_output(AppState *app) {
+    int index = get_selected_task_index(app);
+    if (index < 0 || (size_t)index >= app->task_count) {
+        MessageBoxW(app->hwnd, L"请先选中一条任务。", L"YSM 解包可视化工具", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t open_dir[4096];
+    const wchar_t *target = preferred_open_dir(app, (size_t)index, open_dir, sizeof(open_dir) / sizeof(open_dir[0]));
+    if (target) {
+        ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
+static int select_task_for_context_menu(AppState *app, LPARAM lparam) {
+    if (!app || !app->tasks_view) {
+        return -1;
+    }
+    if (GET_X_LPARAM(lparam) == -1 && GET_Y_LPARAM(lparam) == -1) {
+        return get_selected_task_index(app);
+    }
+
+    POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+    ScreenToClient(app->tasks_view, &pt);
+
+    LVHITTESTINFO hit;
+    ZeroMemory(&hit, sizeof(hit));
+    hit.pt = pt;
+    int index = ListView_HitTest(app->tasks_view, &hit);
+    if (index >= 0) {
+        ListView_SetItemState(app->tasks_view, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(app->tasks_view, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(app->tasks_view, index, FALSE);
+        SetFocus(app->tasks_view);
+    }
+    return index;
+}
+
+static void show_task_context_menu(AppState *app, LPARAM lparam) {
+    int index = select_task_for_context_menu(app, lparam);
+    if (index < 0 || (size_t)index >= app->task_count) {
+        return;
+    }
+
+    POINT pt;
+    if (GET_X_LPARAM(lparam) == -1 && GET_Y_LPARAM(lparam) == -1) {
+        RECT rc;
+        ListView_GetItemRect(app->tasks_view, index, &rc, LVIR_BOUNDS);
+        pt.x = rc.left;
+        pt.y = rc.bottom;
+        ClientToScreen(app->tasks_view, &pt);
+    } else {
+        pt.x = GET_X_LPARAM(lparam);
+        pt.y = GET_Y_LPARAM(lparam);
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING | (app->worker_active ? MF_GRAYED : 0), IDC_PROCESS_SELECTED, L"处理该项目");
+    AppendMenuW(menu, MF_STRING | (app->worker_active ? MF_GRAYED : 0), IDC_REMOVE_TASK_CONTEXT, L"移除该项目");
+    AppendMenuW(menu, MF_STRING, IDC_OPEN_OUTPUT_CONTEXT, L"打开该项目输出目录");
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, app->hwnd, NULL);
+    DestroyMenu(menu);
+}
+
+static void layout_controls(AppState *app) {
+    RECT rc;
+    GetClientRect(app->hwnd, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    int margin = 10;
+    int row_h = 28;
+    int button_w = 110;
+    int small_gap = 8;
+
+    int x = margin;
+    int y = margin;
+    MoveWindow(app->output_edit, x + 110, y, width - (margin * 2) - 110 - button_w - small_gap, row_h, TRUE);
+    MoveWindow(app->browse_button, width - margin - button_w, y, button_w, row_h, TRUE);
+
+    y += row_h + small_gap;
+    MoveWindow(app->add_button, x, y, button_w, row_h, TRUE);
+    MoveWindow(app->remove_button, x + button_w + small_gap, y, button_w + 20, row_h, TRUE);
+    MoveWindow(app->clear_button, x + 2 * (button_w + small_gap) + 20, y, button_w + 20, row_h, TRUE);
+    MoveWindow(app->start_button, x + 3 * (button_w + small_gap) + 40, y, button_w, row_h, TRUE);
+    MoveWindow(app->open_button, width - margin - button_w, y, button_w, row_h, TRUE);
+    MoveWindow(app->auto_open_box, width - margin - button_w - 230, y + 4, 220, row_h, TRUE);
+
+    y += row_h + small_gap;
+    int list_h = (height - y - margin - 24 - small_gap) / 2;
+    if (list_h < 160) {
+        list_h = 160;
+    }
+    MoveWindow(app->tasks_view, margin, y, width - margin * 2, list_h, TRUE);
+    y += list_h + small_gap;
+    MoveWindow(app->log_edit, margin, y, width - margin * 2, height - y - margin - 24 - small_gap, TRUE);
+    MoveWindow(app->status_label, margin, height - margin - 20, width - margin * 2, 20, TRUE);
+}
+
+static void init_list_columns(HWND list) {
+    LVCOLUMNW column;
+    ZeroMemory(&column, sizeof(column));
+    column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+
+    column.pszText = L"状态";
+    column.cx = 110;
+    column.iSubItem = 0;
+    ListView_InsertColumn(list, 0, &column);
+
+    column.pszText = L"输入文件";
+    column.cx = 460;
+    column.iSubItem = 1;
+    ListView_InsertColumn(list, 1, &column);
+
+    column.pszText = L"输出目录";
+    column.cx = 560;
+    column.iSubItem = 2;
+    ListView_InsertColumn(list, 2, &column);
+}
+
+static BOOL init_ui(AppState *app) {
+    NONCLIENTMETRICSW metrics;
+    ZeroMemory(&metrics, sizeof(metrics));
+    metrics.cbSize = sizeof(metrics);
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
+    app->ui_font = CreateFontIndirectW(&metrics.lfMessageFont);
+
+    LOGFONTW mono;
+    ZeroMemory(&mono, sizeof(mono));
+    mono.lfHeight = -15;
+    mono.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    wcscpy(mono.lfFaceName, L"Consolas");
+    app->mono_font = CreateFontIndirectW(&mono);
+
+    app->output_label = CreateWindowExW(
+        0,
+        L"STATIC",
+        L"输出根目录",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+        10,
+        10,
+        96,
+        24,
+        app->hwnd,
+        NULL,
+        NULL,
+        NULL
+    );
+    app->output_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", NULL, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_OUTPUT_EDIT, NULL, NULL);
+    app->browse_button = CreateWindowExW(0, L"BUTTON", L"浏览...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_BROWSE_OUTPUT, NULL, NULL);
+    app->add_button = CreateWindowExW(0, L"BUTTON", L"添加文件", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_ADD_FILES, NULL, NULL);
+    app->remove_button = CreateWindowExW(0, L"BUTTON", L"移除选中", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_REMOVE_SELECTED, NULL, NULL);
+    app->clear_button = CreateWindowExW(0, L"BUTTON", L"清空已完成", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_CLEAR_FINISHED, NULL, NULL);
+    app->start_button = CreateWindowExW(0, L"BUTTON", L"开始处理", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_START, NULL, NULL);
+    app->open_button = CreateWindowExW(0, L"BUTTON", L"打开输出目录", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_OPEN_OUTPUT, NULL, NULL);
+    app->auto_open_box = CreateWindowExW(0, L"BUTTON", L"成功后自动打开输出目录", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_AUTO_OPEN, NULL, NULL);
+
+    app->tasks_view = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        WC_LISTVIEWW,
+        NULL,
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0,
+        app->hwnd,
+        (HMENU)IDC_TASKS,
+        NULL,
+        NULL
+    );
+    app->log_edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        L"EDIT",
+        NULL,
+        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL | WS_HSCROLL,
+        0, 0, 0, 0,
+        app->hwnd,
+        (HMENU)IDC_LOG,
+        NULL,
+        NULL
+    );
+    app->status_label = CreateWindowExW(0, L"STATIC", L"就绪", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, app->hwnd, (HMENU)IDC_STATUS, NULL, NULL);
+
+    if (!app->output_edit || !app->tasks_view || !app->log_edit) {
+        return FALSE;
+    }
+
+    HWND controls[] = {
+        app->output_label, app->output_edit, app->browse_button, app->add_button, app->remove_button, app->clear_button,
+        app->start_button, app->open_button, app->auto_open_box, app->tasks_view, app->log_edit, app->status_label
+    };
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
+        SendMessageW(controls[i], WM_SETFONT, (WPARAM)app->ui_font, TRUE);
+    }
+    SendMessageW(app->log_edit, WM_SETFONT, (WPARAM)app->mono_font, TRUE);
+    SendMessageW(app->log_edit, EM_LIMITTEXT, 8 * 1024 * 1024, 0);
+
+    ListView_SetExtendedListViewStyle(app->tasks_view, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    init_list_columns(app->tasks_view);
+    return TRUE;
+}
+
+static void destroy_app(AppState *app) {
+    if (!app) {
+        return;
+    }
+    if (app->worker_thread) {
+        CloseHandle(app->worker_thread);
+        app->worker_thread = NULL;
+    }
+    for (size_t i = 0; i < app->task_count; ++i) {
+        free_task(&app->tasks[i]);
+    }
+    free(app->tasks);
+    app->tasks = NULL;
+    if (app->ui_font) {
+        DeleteObject(app->ui_font);
+    }
+    if (app->mono_font) {
+        DeleteObject(app->mono_font);
+    }
+}
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    AppState *app = (AppState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (message) {
+        case WM_NCCREATE: {
+            CREATESTRUCTW *create = (CREATESTRUCTW *)lparam;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)create->lpCreateParams);
+            return TRUE;
+        }
+        case WM_CREATE:
+            return 0;
+        case WM_SIZE:
+            if (app) {
+                layout_controls(app);
+            }
+            return 0;
+        case WM_CTLCOLORSTATIC:
+            if (app) {
+                HDC dc = (HDC)wparam;
+                HWND control = (HWND)lparam;
+                if (control == app->output_label || control == app->status_label) {
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, control == app->output_label ? RGB(55, 55, 55) : RGB(80, 80, 80));
+                    return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+                }
+            }
+            break;
+        case WM_DROPFILES:
+            if (app) {
+                handle_dropped_files(app, (HDROP)wparam);
+            } else {
+                DragFinish((HDROP)wparam);
+            }
+            return 0;
+        case WM_COMMAND:
+            if (!app) {
+                return 0;
+            }
+            switch (LOWORD(wparam)) {
+                case IDC_BROWSE_OUTPUT:
+                    choose_output_dir(app);
+                    return 0;
+                case IDC_ADD_FILES:
+                    choose_input_files(app);
+                    return 0;
+                case IDC_REMOVE_SELECTED:
+                    remove_selected_tasks(app);
+                    return 0;
+                case IDC_CLEAR_FINISHED:
+                    clear_finished_tasks(app);
+                    return 0;
+                case IDC_START:
+                    start_processing(app);
+                    return 0;
+                case IDC_OPEN_OUTPUT:
+                    open_selected_output(app);
+                    return 0;
+                case IDC_PROCESS_SELECTED:
+                    process_selected_task(app);
+                    return 0;
+                case IDC_REMOVE_TASK_CONTEXT:
+                    remove_selected_tasks(app);
+                    return 0;
+                case IDC_OPEN_OUTPUT_CONTEXT:
+                    open_selected_output(app);
+                    return 0;
+                default:
+                    break;
+            }
+            break;
+        case WM_NOTIFY:
+            if (app) {
+                NMHDR *hdr = (NMHDR *)lparam;
+                if (hdr && hdr->hwndFrom == app->tasks_view && hdr->code == NM_DBLCLK) {
+                    process_selected_task(app);
+                    return 0;
+                }
+            }
+            break;
+        case WM_CONTEXTMENU:
+            if (app && (HWND)wparam == app->tasks_view) {
+                show_task_context_menu(app, lparam);
+                return 0;
+            }
+            break;
+        case WM_APP_LOG:
+            if (app) {
+                wchar_t *text = (wchar_t *)lparam;
+                append_log_text(app, text);
+                free(text);
+            }
+            return 0;
+        case WM_APP_REFRESH:
+            if (app) {
+                refresh_task_list(app);
+            }
+            return 0;
+        case WM_APP_DONE:
+            if (app) {
+                app->worker_active = false;
+                if (app->worker_thread) {
+                    CloseHandle(app->worker_thread);
+                    app->worker_thread = NULL;
+                }
+                app->single_task_only = false;
+                app->single_task_index = (size_t)-1;
+                set_controls_enabled(app, TRUE);
+                set_status_text(app, L"处理完成");
+                append_log_text(app, L"=== 队列已完成 ===\r\n");
+                if (app->exit_when_done) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            return 0;
+        case WM_DESTROY:
+            DragAcceptFiles(hwnd, FALSE);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+static void seed_repo_root(AppState *app) {
+    GetModuleFileNameW(NULL, app->repo_root, (DWORD)(sizeof(app->repo_root) / sizeof(app->repo_root[0])));
+    wchar_t *slash = wcsrchr(app->repo_root, L'\\');
+    if (slash) {
+        *slash = L'\0';
+    }
+}
+
+static void parse_command_line(AppState *app, int argc, wchar_t **argv, bool *auto_start) {
+    *auto_start = false;
+    wchar_t output_root[4096];
+    join_path(output_root, sizeof(output_root) / sizeof(output_root[0]), app->repo_root, L"unpacked_generic");
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"--output-root") == 0 && i + 1 < argc) {
+            _snwprintf(output_root, sizeof(output_root) / sizeof(output_root[0]), L"%ls", argv[++i]);
+            output_root[(sizeof(output_root) / sizeof(output_root[0])) - 1] = L'\0';
+            continue;
+        }
+        if (_wcsicmp(argv[i], L"--auto-start") == 0) {
+            *auto_start = true;
+            continue;
+        }
+        if (_wcsicmp(argv[i], L"--exit-when-done") == 0) {
+            app->exit_when_done = true;
+            continue;
+        }
+    }
+    SetWindowTextW(app->output_edit, output_root);
+
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"--auto-start") == 0 || _wcsicmp(argv[i], L"--exit-when-done") == 0) {
+            continue;
+        }
+        if (_wcsicmp(argv[i], L"--output-root") == 0 && i + 1 < argc) {
+            i++;
+            continue;
+        }
+        add_task(app, argv[i]);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR cmd_line, int show_cmd) {
+    (void)prev_instance;
+    (void)cmd_line;
+
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    INITCOMMONCONTROLSEX icex;
+    ZeroMemory(&icex, sizeof(icex));
+    icex.dwSize = sizeof(icex);
+    icex.dwICC = ICC_LISTVIEW_CLASSES;
+    InitCommonControlsEx(&icex);
+
+    AppState app;
+    ZeroMemory(&app, sizeof(app));
+    app.single_task_index = (size_t)-1;
+    g_app = &app;
+    seed_repo_root(&app);
+
+    HICON large_icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    HICON small_icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!large_icon) {
+        large_icon = LoadIconW(NULL, IDI_APPLICATION);
+    }
+    if (!small_icon) {
+        small_icon = LoadIconW(NULL, IDI_APPLICATION);
+    }
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"YsmDecGuiWindow";
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hIcon = large_icon;
+    wc.hIconSm = small_icon;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_ACCEPTFILES,
+        wc.lpszClassName,
+        L"YSM C 解包恢复工具",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1280,
+        820,
+        NULL,
+        NULL,
+        instance,
+        &app
+    );
+    if (!hwnd) {
+        CoUninitialize();
+        return 1;
+    }
+    app.hwnd = hwnd;
+    SetWindowTextW(hwnd, L"YSM C 解包恢复工具");
+    if (!init_ui(&app)) {
+        DestroyWindow(hwnd);
+        CoUninitialize();
+        return 1;
+    }
+    set_controls_enabled(&app, TRUE);
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool auto_start = false;
+    if (argv) {
+        parse_command_line(&app, argc, argv, &auto_start);
+        LocalFree(argv);
+    } else {
+        wchar_t output_root[4096];
+        join_path(output_root, sizeof(output_root) / sizeof(output_root[0]), app.repo_root, L"unpacked_generic");
+        SetWindowTextW(app.output_edit, output_root);
+    }
+
+    ShowWindow(hwnd, show_cmd ? show_cmd : SW_SHOWDEFAULT);
+    UpdateWindow(hwnd);
+    layout_controls(&app);
+    refresh_task_list(&app);
+    if (auto_start && app.task_count > 0) {
+        start_processing(&app);
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    destroy_app(&app);
+    CoUninitialize();
+    return (int)msg.wParam;
+}
