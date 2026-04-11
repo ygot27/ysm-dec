@@ -37,6 +37,13 @@ Typical outputs / 常见输出：
 │  ├─ ysm_post.c
 │  ├─ ysm_gui.c
 │  ├─ ysm_gui.rc
+│  ├─ ysm_common.h
+│  ├─ ysm_compat.h
+│  ├─ ysm_post_platform.inc
+│  ├─ ysm_post_models.inc
+│  ├─ ysm_post_animations.inc
+│  ├─ ysm_post_geometry.inc
+│  ├─ ysm_post_pack.inc
 │  ├─ gcc_wmain_shim.c
 │  ├─ gcc_wwinmain_shim.c
 │  └─ zstddeclib.c
@@ -57,6 +64,7 @@ Typical outputs / 常见输出：
 - `zig` or `gcc` in `PATH` / `PATH` 中可用的 `zig` 或 `gcc`
 - For GCC GUI builds: `windres` / 使用 GCC 构建 GUI 时还需要 `windres`
 - For GCC `ysm_post.c`: Windows Imaging Component headers/libs such as `wincodec.h` and `libwindowscodecs.a`
+- `ysm_post.c` also links zlib for PNG output / `ysm_post.c` 还会链接 zlib 用于 PNG 输出
 - 对 GCC 的 `ysm_post.c` 构建，还需要 Windows Imaging Component 相关头文件和库，例如 `wincodec.h` 与 `libwindowscodecs.a`
 
 Compiler detection order / 编译器自动探测顺序：

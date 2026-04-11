@@ -181,6 +181,7 @@ if errorlevel 1 (
   -Wextra ^
   -municode ^
   csrc\ysm_post.c ^
+  -lz ^
   -lwindowscodecs ^
   -lole32 ^
   -luuid ^
@@ -329,6 +330,7 @@ if errorlevel 1 (
   %GCC_LIB_FLAG% ^
   csrc\ysm_post.c ^
   csrc\gcc_wmain_shim.c ^
+  -lz ^
   -lwindowscodecs ^
   -lole32 ^
   -luuid ^

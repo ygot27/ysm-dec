@@ -13,6 +13,8 @@
 #include <windows.h>
 #endif
 
+#include "ysm_common.h"
+
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 
@@ -23,10 +25,11 @@
 #define SKIPPABLE_MAGIC_MASK 0xfffffff0u
 #define SKIPPABLE_MAGIC 0x184d2a50u
 
-typedef struct {
-    uint8_t *data;
-    size_t size;
-} Buffer;
+#define CUSTOM_CHUNK_XOR 0xd4e9u
+#define CHACHA_BLOCK_SIZE 64
+#define CHACHA_ROUNDS_MASK 0x3fu
+#define CHACHA_ROUNDS_BASE 0x40u
+#define SKIP_WINDOW_MASK 0x3ffu
 
 typedef struct {
     uint64_t footer_words[7];
@@ -75,208 +78,6 @@ typedef struct {
     size_t native_stage2_size;
     size_t trailing_partial_size;
 } Stage2Info;
-
-static void die(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    exit(1);
-}
-
-#ifdef _WIN32
-static void write_wide_text_stream(FILE *stream, const wchar_t *text) {
-    HANDLE handle;
-    DWORD mode;
-
-    if (!text) {
-        return;
-    }
-
-    handle = stream == stderr ? GetStdHandle(STD_ERROR_HANDLE) : GetStdHandle(STD_OUTPUT_HANDLE);
-    if (handle && handle != INVALID_HANDLE_VALUE && GetConsoleMode(handle, &mode)) {
-        DWORD written = 0;
-        WriteConsoleW(handle, text, (DWORD)wcslen(text), &written, NULL);
-        return;
-    }
-
-    {
-        int need = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
-        if (need > 0) {
-            char *utf8 = (char *)malloc((size_t)need);
-            if (utf8) {
-                WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, need, NULL, NULL);
-                if (handle && handle != INVALID_HANDLE_VALUE) {
-                    size_t total = (size_t)(need - 1);
-                    size_t offset = 0;
-                    while (offset < total) {
-                        DWORD chunk = 0;
-                        DWORD want = (DWORD)(total - offset);
-                        if (!WriteFile(handle, utf8 + offset, want, &chunk, NULL) || chunk == 0) {
-                            break;
-                        }
-                        offset += chunk;
-                    }
-                } else {
-                    fwrite(utf8, 1, (size_t)(need - 1), stream);
-                    fflush(stream);
-                }
-                free(utf8);
-                return;
-            }
-        }
-    }
-
-    fputws(text, stream);
-    fflush(stream);
-}
-#else
-static void write_wide_text_stream(FILE *stream, const wchar_t *text) {
-    if (!text) {
-        return;
-    }
-    fputws(text, stream);
-    fflush(stream);
-}
-#endif
-
-static void write_wide_streamf(FILE *stream, const wchar_t *fmt, ...) {
-    va_list ap;
-    va_list ap_copy;
-    int needed;
-    wchar_t *buffer;
-
-    va_start(ap, fmt);
-    va_copy(ap_copy, ap);
-    needed = _vscwprintf(fmt, ap_copy);
-    va_end(ap_copy);
-    if (needed < 0) {
-        va_end(ap);
-        return;
-    }
-
-    buffer = (wchar_t *)calloc((size_t)needed + 1, sizeof(wchar_t));
-    if (!buffer) {
-        va_end(ap);
-        die("out of memory");
-    }
-    _vsnwprintf(buffer, (size_t)needed + 1, fmt, ap);
-    va_end(ap);
-    buffer[needed] = L'\0';
-    write_wide_text_stream(stream, buffer);
-    free(buffer);
-}
-
-static wchar_t *path_join(const wchar_t *dir, const wchar_t *name) {
-    size_t a = wcslen(dir);
-    size_t b = wcslen(name);
-    bool need_sep = a > 0 && dir[a - 1] != L'\\' && dir[a - 1] != L'/';
-    wchar_t *out = (wchar_t *)calloc(a + b + (need_sep ? 2 : 1), sizeof(wchar_t));
-    if (!out) {
-        die("out of memory");
-    }
-    memcpy(out, dir, a * sizeof(wchar_t));
-    if (need_sep) {
-        out[a++] = L'\\';
-    }
-    memcpy(out + a, name, (b + 1) * sizeof(wchar_t));
-    return out;
-}
-
-static void ensure_dir(const wchar_t *path) {
-    size_t len = wcslen(path);
-    wchar_t *tmp = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
-    size_t i;
-    if (!tmp) {
-        die("out of memory");
-    }
-    memcpy(tmp, path, (len + 1) * sizeof(wchar_t));
-    for (i = 0; tmp[i] != 0; ++i) {
-        if (tmp[i] == L'/' || tmp[i] == L'\\') {
-            wchar_t old = tmp[i];
-            if (i > 0 && tmp[i - 1] != L':') {
-                tmp[i] = 0;
-                _wmkdir(tmp);
-                tmp[i] = old;
-            }
-        }
-    }
-    _wmkdir(tmp);
-    free(tmp);
-}
-
-static Buffer read_all_file(const wchar_t *path) {
-    FILE *fp = _wfopen(path, L"rb");
-    long len;
-    Buffer out;
-    if (!fp) {
-        die("failed to open file");
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        die("fseek failed");
-    }
-    len = ftell(fp);
-    if (len < 0) {
-        die("ftell failed");
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        die("fseek failed");
-    }
-    out.size = (size_t)len;
-    out.data = (uint8_t *)malloc(out.size ? out.size : 1);
-    if (!out.data) {
-        die("out of memory");
-    }
-    if (out.size && fread(out.data, 1, out.size, fp) != out.size) {
-        die("failed to read file");
-    }
-    fclose(fp);
-    return out;
-}
-
-static void write_all_file(const wchar_t *path, const void *data, size_t size) {
-    FILE *fp = _wfopen(path, L"wb");
-    if (!fp) {
-        die("failed to open output file");
-    }
-    if (size && fwrite(data, 1, size, fp) != size) {
-        fclose(fp);
-        die("failed to write output file");
-    }
-    fclose(fp);
-}
-
-static void buffer_reserve(Buffer *buf, size_t *capacity, size_t needed) {
-    uint8_t *tmp;
-    size_t new_cap;
-    if (*capacity >= needed) {
-        return;
-    }
-    new_cap = *capacity ? *capacity : 4096;
-    while (new_cap < needed) {
-        if (new_cap > ((size_t)-1) / 2) {
-            new_cap = needed;
-            break;
-        }
-        new_cap *= 2;
-    }
-    tmp = (uint8_t *)realloc(buf->data, new_cap ? new_cap : 1);
-    if (!tmp) {
-        die("out of memory");
-    }
-    buf->data = tmp;
-    *capacity = new_cap;
-}
-
-static void buffer_append(Buffer *buf, size_t *capacity, const void *data, size_t len) {
-    if (!len) {
-        return;
-    }
-    buffer_reserve(buf, capacity, buf->size + len);
-    memcpy(buf->data + buf->size, data, len);
-    buf->size += len;
-}
 
 static uint64_t rol64(uint64_t x, unsigned r) {
     return ((x << r) & MASK64) | (x >> (64 - r));
@@ -609,7 +410,7 @@ static void derive_crypto3(const uint8_t footer56[56], Crypto3State *out) {
     }
     out->seed1 = mix_seed1(out->footer_words);
     out->seed2 = mix_seed2(out->footer_words);
-    out->p1 = (uint32_t)((out->seed1 & 0x3f) | 0x40);
+    out->p1 = (uint32_t)((out->seed1 & CHACHA_ROUNDS_MASK) | CHACHA_ROUNDS_BASE);
     out->p2 = (uint32_t)(10 + (out->seed1 % 3) * 10);
     out->nonce64 = out->footer_words[6];
     hchacha_rounds(footer56, footer56 + 32, (int)out->p2, out->subkey);
@@ -646,12 +447,9 @@ static OuterParts parse_outer_parts(const Buffer *input) {
     parts.payload.size = parts.footer56_start - parts.payload_start;
     parts.footer56.size = 56;
     parts.checksum8.size = 8;
-    parts.payload.data = (uint8_t *)malloc(parts.payload.size ? parts.payload.size : 1);
-    parts.footer56.data = (uint8_t *)malloc(56);
-    parts.checksum8.data = (uint8_t *)malloc(8);
-    if (!parts.payload.data || !parts.footer56.data || !parts.checksum8.data) {
-        die("out of memory");
-    }
+    parts.payload.data = (uint8_t *)xmalloc(parts.payload.size ? parts.payload.size : 1);
+    parts.footer56.data = (uint8_t *)xmalloc(56);
+    parts.checksum8.data = (uint8_t *)xmalloc(8);
     memcpy(parts.payload.data, input->data + parts.payload_start, parts.payload.size);
     memcpy(parts.footer56.data, input->data + parts.footer56_start, 56);
     memcpy(parts.checksum8.data, input->data + parts.checksum8_start, 8);
@@ -923,11 +721,8 @@ static void recover_patched_objb_low_stream(
     size_t segment_cap = 0;
 
     memcpy(key, crypto->subkey, 32);
-    patched_low->data = (uint8_t *)malloc(payload->size ? payload->size : 1);
+    patched_low->data = (uint8_t *)xmalloc(payload->size ? payload->size : 1);
     patched_low->size = payload->size;
-    if (!patched_low->data) {
-        die("out of memory");
-    }
     while (next_need && raw_pos < payload->size) {
         size_t take = (size_t)next_need;
         uint8_t repeated[48];
@@ -964,7 +759,7 @@ static void recover_patched_objb_low_stream(
             nonce = read_u64_le(state48 + 40);
             rounds_after = (uint32_t)(10 + 10 * (hash64 % 3));
             rounds = rounds_after;
-            next_need_after = ((hash64 & 0x3full) | 0x40ull) * 64ull;
+            next_need_after = ((hash64 & (uint64_t)CHACHA_ROUNDS_MASK) | (uint64_t)CHACHA_ROUNDS_BASE) * CHACHA_BLOCK_SIZE;
             next_need = next_need_after;
         } else {
             counter = counter_after_cipher;
@@ -972,11 +767,7 @@ static void recover_patched_objb_low_stream(
         }
         if (segment_count == segment_cap) {
             size_t new_cap = segment_cap ? segment_cap * 2 : 64;
-            SegmentInfo *tmp = (SegmentInfo *)realloc(segments, new_cap * sizeof(SegmentInfo));
-            if (!tmp) {
-                die("out of memory");
-            }
-            segments = tmp;
+            segments = (SegmentInfo *)xrealloc(segments, new_cap * sizeof(SegmentInfo));
             segment_cap = new_cap;
         }
         segments[segment_count].raw_offset = raw_pos;
@@ -1019,11 +810,9 @@ static size_t skip_skippable_frames(const Buffer *stage1, Stage2Info *info) {
 
 static void rebuild_standard_zstd_stream(const Buffer *stage1, Buffer *rebuilt, Stage2Info *info) {
     size_t pos;
-    size_t capacity = 0;
 
     memset(info, 0, sizeof(*info));
-    rebuilt->data = NULL;
-    rebuilt->size = 0;
+    memset(rebuilt, 0, sizeof(*rebuilt));
 
     pos = skip_skippable_frames(stage1, info);
     if (pos >= stage1->size) {
@@ -1039,7 +828,7 @@ static void rebuild_standard_zstd_stream(const Buffer *stage1, Buffer *rebuilt, 
         die("frame header overruns stage1 stream");
     }
 
-    buffer_append(rebuilt, &capacity, stage1->data + pos, info->frame_header_size);
+    buffer_append(rebuilt, stage1->data + pos, info->frame_header_size);
     pos += info->frame_header_size;
 
     while (pos < stage1->size) {
@@ -1056,7 +845,7 @@ static void rebuild_standard_zstd_stream(const Buffer *stage1, Buffer *rebuilt, 
         block_type = (uint32_t)((b0 >> 5) & 3u);
         size = (uint32_t)(((((uint32_t)(b0 & 0x1fu)) << 16) |
                  ((uint32_t)stage1->data[pos + 2] << 8) |
-                 (uint32_t)stage1->data[pos + 1]) ^ 0xd4e9u);
+                 (uint32_t)stage1->data[pos + 1]) ^ CUSTOM_CHUNK_XOR);
         if (block_type == 2) {
             die("encountered reserved custom block type");
         }
@@ -1068,8 +857,8 @@ static void rebuild_standard_zstd_stream(const Buffer *stage1, Buffer *rebuilt, 
         header[0] = (uint8_t)(((b0 >> 7) & 1u) | (((block_type == 3 ? 0u : (block_type == 1 ? 1u : 2u))) << 1) | ((size & 0x1fu) << 3));
         header[1] = (uint8_t)((size >> 5) & 0xffu);
         header[2] = (uint8_t)((size >> 13) & 0xffu);
-        buffer_append(rebuilt, &capacity, header, 3);
-        buffer_append(rebuilt, &capacity, stage1->data + pos + 3, body_len);
+        buffer_append(rebuilt, header, 3);
+        buffer_append(rebuilt, stage1->data + pos + 3, body_len);
         info->chunk_count += 1;
         pos += 3 + body_len;
         if ((b0 >> 7) & 1u) {
@@ -1084,12 +873,10 @@ static void rebuild_standard_zstd_stream(const Buffer *stage1, Buffer *rebuilt, 
 
 static void decompress_rebuilt_stage2(const Buffer *rebuilt, Buffer *full_stage2, Stage2Info *info) {
     ZSTD_DCtx *dctx;
-    size_t capacity = 0;
     ZSTD_inBuffer in;
     uint8_t tmp[1 << 20];
 
-    full_stage2->data = NULL;
-    full_stage2->size = 0;
+    memset(full_stage2, 0, sizeof(*full_stage2));
     dctx = ZSTD_createDCtx();
     if (!dctx) {
         die("ZSTD_createDCtx failed");
@@ -1110,7 +897,7 @@ static void decompress_rebuilt_stage2(const Buffer *rebuilt, Buffer *full_stage2
             ZSTD_freeDCtx(dctx);
             die("ZSTD_decompressStream failed");
         }
-        buffer_append(full_stage2, &capacity, tmp, out.pos);
+        buffer_append(full_stage2, tmp, out.pos);
         if (ret == 0 && in.pos >= in.size) {
             break;
         }
@@ -1294,43 +1081,31 @@ int wmain(int argc, wchar_t **argv) {
     derive_crypto3(parts.footer56.data, &crypto);
 
     crypto3_chacha.size = parts.payload.size;
-    crypto3_chacha.data = (uint8_t *)malloc(crypto3_chacha.size ? crypto3_chacha.size : 1);
-    if (!crypto3_chacha.data) {
-        die("out of memory");
-    }
+    crypto3_chacha.data = (uint8_t *)xmalloc(crypto3_chacha.size ? crypto3_chacha.size : 1);
     chacha_xor_segment(parts.payload.data, parts.payload.size, crypto.subkey, 0, crypto.nonce64,
                        (int)crypto.p2, crypto3_chacha.data, NULL);
 
     recover_patched_objb_low_stream(&parts.payload, &crypto, &patched_low, &segments, &segment_count);
 
     patched_outer.size = patched_low.size;
-    patched_outer.data = (uint8_t *)malloc(patched_outer.size ? patched_outer.size : 1);
-    if (!patched_outer.data) {
-        die("out of memory");
-    }
+    patched_outer.data = (uint8_t *)xmalloc(patched_outer.size ? patched_outer.size : 1);
     xor_with_mt19937_64(patched_low.data, patched_low.size, crypto.seed2, patched_outer.data);
     if (patched_outer.size < 2) {
         die("patched outer stream too small");
     }
     header_u16 = (uint16_t)read_u32_le(patched_outer.data) & 0xffffu;
-    skip = header_u16 & 0x3ffu;
+    skip = header_u16 & SKIP_WINDOW_MASK;
     if ((size_t)(2 + skip) > patched_outer.size) {
         die("skip window exceeds patched outer size");
     }
     patched_outer_after_skip.size = patched_outer.size - (2 + skip);
-    patched_outer_after_skip.data = (uint8_t *)malloc(patched_outer_after_skip.size ? patched_outer_after_skip.size : 1);
-    if (!patched_outer_after_skip.data) {
-        die("out of memory");
-    }
+    patched_outer_after_skip.data = (uint8_t *)xmalloc(patched_outer_after_skip.size ? patched_outer_after_skip.size : 1);
     memcpy(patched_outer_after_skip.data, patched_outer.data + 2 + skip, patched_outer_after_skip.size);
 
     rebuild_standard_zstd_stream(&patched_outer_after_skip, &rebuilt_stage2, &stage2_info);
     decompress_rebuilt_stage2(&rebuilt_stage2, &full_stage2, &stage2_info);
     native_stage2.size = stage2_info.native_stage2_size;
-    native_stage2.data = (uint8_t *)malloc(native_stage2.size ? native_stage2.size : 1);
-    if (!native_stage2.data) {
-        die("out of memory");
-    }
+    native_stage2.data = (uint8_t *)xmalloc(native_stage2.size ? native_stage2.size : 1);
     memcpy(native_stage2.data, full_stage2.data, native_stage2.size);
 
     write_outputs(&input, argv[2], &parts, &crypto, &crypto3_chacha, &patched_low, &patched_outer,
